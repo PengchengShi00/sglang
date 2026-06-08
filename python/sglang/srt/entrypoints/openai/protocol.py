@@ -586,6 +586,7 @@ class ChatCompletionRequest(BaseModel):
         default="auto", examples=["none"]
     )  # noqa
     parallel_tool_calls: bool = True
+    return_token_ids: bool = False
     return_hidden_states: bool = False
     return_routed_experts: bool = False
     return_cached_tokens_details: bool = False
@@ -599,6 +600,22 @@ class ChatCompletionRequest(BaseModel):
     )
 
     # Extra parameters for SRT backend only and will be ignored by OpenAI models.
+    input_ids: Optional[List[int]] = Field(
+        default=None,
+        description="Token IDs as input. Only used when messages is empty.",
+    )
+    image_data: Optional[Any] = Field(
+        default=None,
+        description="Image data used with input_ids when messages is empty.",
+    )
+    video_data: Optional[Any] = Field(
+        default=None,
+        description="Video data used with input_ids when messages is empty.",
+    )
+    audio_data: Optional[Any] = Field(
+        default=None,
+        description="Audio data used with input_ids when messages is empty.",
+    )
     top_k: Optional[int] = None
     min_p: Optional[float] = None
     min_tokens: int = 0
@@ -668,6 +685,31 @@ class ChatCompletionRequest(BaseModel):
                 values["tool_choice"] = "none"
             else:
                 values["tool_choice"] = "auto"
+        return values
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_input_ids(cls, values):
+        messages = values.get("messages")
+        input_ids = values.get("input_ids")
+        image_data = values.get("image_data")
+        video_data = values.get("video_data")
+        audio_data = values.get("audio_data")
+        has_multimodal_data = any(x is not None for x in (image_data, video_data, audio_data))
+
+        if input_ids is not None and messages != []:
+            raise ValueError(
+                "messages must be [] when input_ids is provided."
+            )
+        if input_ids is None and has_multimodal_data:
+            raise ValueError(
+                "top-level multimodal data requires input_ids and messages must be []."
+            )
+        if input_ids is not None and isinstance(input_ids, list) and len(input_ids) == 0:
+            raise ValueError("input_ids must not be an empty list.")
+        if (messages is None or messages == [] or messages == "") and input_ids is None:
+            raise ValueError("Either messages or input_ids must be provided.")
+
         return values
 
     @model_validator(mode="before")
@@ -838,6 +880,7 @@ class ChatCompletionResponseChoice(BaseModel):
     index: int
     message: ChatMessage
     logprobs: Optional[Union[LogProbs, ChoiceLogprobs]] = None
+    output_ids: Optional[List[int]] = None
     finish_reason: Optional[
         Literal[
             "stop", "length", "tool_calls", "content_filter", "function_call", "abort"
@@ -851,6 +894,8 @@ class ChatCompletionResponseChoice(BaseModel):
         data = handler(self)
         if self.hidden_states is None:
             data.pop("hidden_states", None)
+        if self.output_ids is None:
+            data.pop("output_ids", None)
         return data
 
 
@@ -891,12 +936,20 @@ class ChatCompletionResponseStreamChoice(BaseModel):
     index: int
     delta: DeltaMessage
     logprobs: Optional[Union[LogProbs, ChoiceLogprobs]] = None
+    output_ids: Optional[List[int]] = None
     finish_reason: Optional[
         Literal[
             "stop", "length", "tool_calls", "content_filter", "function_call", "abort"
         ]
     ] = None
     matched_stop: Union[None, int, str] = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if self.output_ids is None:
+            data.pop("output_ids", None)
+        return data
 
 
 class ChatCompletionStreamResponse(BaseModel):

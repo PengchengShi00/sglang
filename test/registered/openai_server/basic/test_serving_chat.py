@@ -57,6 +57,7 @@ class _MockTokenizerManager:
         async def _mock_generate():
             yield {
                 "text": "Test response",
+                "output_ids": [101, 102],
                 "meta_info": {
                     "id": f"chatcmpl-{uuid.uuid4()}",
                     "prompt_tokens": 10,
@@ -94,14 +95,14 @@ class ServingChatTestCase(unittest.TestCase):
             model="x",
             messages=[{"role": "user", "content": "Hi?"}],
             temperature=0.7,
-            max_tokens=100,
+            max_completion_tokens=100,
             stream=False,
         )
         self.stream_req = ChatCompletionRequest(
             model="x",
             messages=[{"role": "user", "content": "Hi?"}],
             temperature=0.7,
-            max_tokens=100,
+            max_completion_tokens=100,
             stream=True,
         )
 
@@ -134,6 +135,135 @@ class ServingChatTestCase(unittest.TestCase):
             self.assertIsInstance(adapted, GenerateReqInput)
             self.assertFalse(adapted.stream)
             self.assertEqual(processed, self.basic_req)
+
+    def test_convert_to_internal_request_with_input_ids(self):
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[],
+            input_ids=[11, 22, 33],
+            max_completion_tokens=16,
+            stream=False,
+        )
+
+        with patch.object(self.chat, "_process_messages") as proc_mock:
+            adapted, processed = self.chat._convert_to_internal_request(
+                req, self.fastapi_request
+            )
+
+        proc_mock.assert_not_called()
+        self.assertIsInstance(adapted, GenerateReqInput)
+        self.assertEqual(adapted.input_ids, [11, 22, 33])
+        self.assertIsNone(adapted.text)
+        self.assertEqual(processed, req)
+
+    def test_convert_to_internal_request_with_input_ids_and_image_data(self):
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[],
+            input_ids=[11, 22, 33],
+            image_data=["data:image/png;base64,AAAA"],
+            max_completion_tokens=16,
+            stream=False,
+        )
+
+        with patch.object(self.chat, "_process_messages") as proc_mock:
+            adapted, processed = self.chat._convert_to_internal_request(
+                req, self.fastapi_request
+            )
+
+        proc_mock.assert_not_called()
+        self.assertIsInstance(adapted, GenerateReqInput)
+        self.assertEqual(adapted.input_ids, [11, 22, 33])
+        self.assertEqual(adapted.image_data, ["data:image/png;base64,AAAA"])
+        self.assertEqual(adapted.modalities, ["image"])
+        self.assertEqual(processed, req)
+
+    def test_validate_request_allows_input_ids(self):
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[],
+            input_ids=[11, 22, 33],
+        )
+
+        self.assertIsNone(self.chat._validate_request(req))
+
+    def test_input_ids_requires_empty_messages(self):
+        with self.assertRaises(ValueError):
+            ChatCompletionRequest(
+                model="x",
+                input_ids=[11, 22, 33],
+            )
+
+    def test_input_ids_rejects_non_empty_messages(self):
+        with self.assertRaises(ValueError):
+            ChatCompletionRequest(
+                model="x",
+                messages=[{"role": "user", "content": "Hi?"}],
+                input_ids=[11, 22, 33],
+            )
+
+    def test_top_level_image_data_rejects_non_empty_messages(self):
+        with self.assertRaises(ValueError):
+            ChatCompletionRequest(
+                model="x",
+                messages=[{"role": "user", "content": "Hi?"}],
+                image_data=["data:image/png;base64,AAAA"],
+            )
+
+    def test_build_chat_response_returns_output_ids_when_requested(self):
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Hi?"}],
+            return_token_ids=True,
+        )
+        ret = [
+            {
+                "text": "Test response",
+                "output_ids": [101, 102],
+                "meta_info": {
+                    "id": "chatcmpl-test",
+                    "prompt_tokens": 3,
+                    "completion_tokens": 2,
+                    "reasoning_tokens": 0,
+                    "cached_tokens": 0,
+                    "finish_reason": {"type": "stop", "matched": None},
+                    "weight_version": "default",
+                },
+            }
+        ]
+
+        response = self.chat._build_chat_response(req, ret, created=123)
+
+        self.assertEqual(response.choices[0].output_ids, [101, 102])
+        dumped = response.model_dump()
+        self.assertEqual(dumped["choices"][0]["output_ids"], [101, 102])
+
+    def test_build_chat_response_omits_output_ids_by_default(self):
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Hi?"}],
+        )
+        ret = [
+            {
+                "text": "Test response",
+                "output_ids": [101, 102],
+                "meta_info": {
+                    "id": "chatcmpl-test",
+                    "prompt_tokens": 3,
+                    "completion_tokens": 2,
+                    "reasoning_tokens": 0,
+                    "cached_tokens": 0,
+                    "finish_reason": {"type": "stop", "matched": None},
+                    "weight_version": "default",
+                },
+            }
+        ]
+
+        response = self.chat._build_chat_response(req, ret, created=123)
+
+        self.assertIsNone(response.choices[0].output_ids)
+        dumped = response.model_dump()
+        self.assertNotIn("output_ids", dumped["choices"][0])
 
     def test_jinja_uses_openai_tool_schema_first(self):
         """Ensure Jinja chat templates receive OpenAI-shaped tools by default."""
@@ -669,7 +799,7 @@ class ServingChatTestCase(unittest.TestCase):
         from sglang.srt.managers.template_manager import TemplateManager
         from sglang.srt.server_args import PortArgs, ServerArgs
 
-        server_args = ServerArgs(model_path="deepseek-ai/DeepSeek-V3.2")
+        server_args = ServerArgs(model_path="/mnt/shared-storage-user/ailab-sys/shipengcheng/models/Qwen/Qwen3-VL-4B-Instruct/")
         port_args = PortArgs.init_new(server_args)
 
         # Use mocks for TokenizerManager components to avoid full initialization
@@ -737,7 +867,7 @@ class ServingChatTestCase(unittest.TestCase):
             model="x",
             messages=[{"role": "user", "content": "Hi?"}],
             temperature=0.7,
-            max_tokens=100,
+            max_completion_tokens=100,
             stream=True,
         )
 

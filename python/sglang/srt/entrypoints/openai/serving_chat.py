@@ -193,8 +193,8 @@ class OpenAIServingChat(OpenAIServingBase):
 
     def _validate_request(self, request: ChatCompletionRequest) -> Optional[str]:
         """Validate that the input is valid."""
-        if not request.messages:
-            return "Messages cannot be empty."
+        if not request.messages and request.input_ids is None:
+            return "Either messages or input_ids must be provided."
 
         if (
             isinstance(request.tool_choice, str)
@@ -260,8 +260,27 @@ class OpenAIServingChat(OpenAIServingBase):
         """Convert OpenAI chat completion request to internal format"""
         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
 
-        # Process messages and apply chat template
-        processed_messages = self._process_messages(request, is_multimodal)
+        # Process messages and apply chat template, unless token IDs are supplied directly.
+        if request.input_ids is not None:
+            modalities = []
+            if request.image_data is not None:
+                modalities.append("image")
+            if request.video_data is not None:
+                modalities.append("video")
+            if request.audio_data is not None:
+                modalities.append("audio")
+            processed_messages = MessageProcessingResult(
+                prompt="",
+                prompt_ids=request.input_ids,
+                image_data=request.image_data,
+                video_data=request.video_data,
+                audio_data=request.audio_data,
+                modalities=modalities,
+                stop=[],
+                tool_call_constraint=None,
+            )
+        else:
+            processed_messages = self._process_messages(request, is_multimodal)
 
         # Build sampling parameters
         sampling_params = request.to_sampling_params(
@@ -271,7 +290,9 @@ class OpenAIServingChat(OpenAIServingBase):
         )
 
         # Handle single vs multiple requests
-        if is_multimodal:
+        if request.input_ids is not None:
+            prompt_kwargs = {"input_ids": processed_messages.prompt_ids}
+        elif is_multimodal:
             prompt_kwargs = {"text": processed_messages.prompt}
         else:
             if isinstance(processed_messages.prompt_ids, str):
@@ -643,6 +664,7 @@ class OpenAIServingChat(OpenAIServingBase):
         # State tracking for streaming
         is_firsts = {}
         stream_buffers = {}
+        output_id_buffers = {}
         n_prev_tokens = {}
         has_tool_calls = {}
         finish_reasons = {}
@@ -714,25 +736,36 @@ class OpenAIServingChat(OpenAIServingBase):
                 # First chunk with role
                 if is_firsts.get(index, True):
                     is_firsts[index] = False
-                    delta = DeltaMessage(role="assistant", content="")
-                    choice_data = ChatCompletionResponseStreamChoice(
-                        index=index,
-                        delta=delta,
-                        finish_reason=None,
-                        logprobs=None,
-                    )
-                    chunk = ChatCompletionStreamResponse(
-                        id=content["meta_info"]["id"],
-                        created=int(time.time()),
-                        choices=[choice_data],
-                        model=request.model,
-                    )
-                    yield f"data: {chunk.model_dump_json()}\n\n"
-                    stream_started = True
+                    if not request.return_token_ids:
+                        delta = DeltaMessage(role="assistant", content="")
+                        choice_data = ChatCompletionResponseStreamChoice(
+                            index=index,
+                            delta=delta,
+                            finish_reason=None,
+                            logprobs=None,
+                        )
+                        chunk = ChatCompletionStreamResponse(
+                            id=content["meta_info"]["id"],
+                            created=int(time.time()),
+                            choices=[choice_data],
+                            model=request.model,
+                        )
+                        yield f"data: {chunk.model_dump_json()}\n\n"
+                        stream_started = True
 
                 stream_buffer = stream_buffers.get(index, "")
-                delta = content["text"][len(stream_buffer) :]
+                delta = content.get("text", "")[len(stream_buffer) :]
                 stream_buffers[index] = stream_buffer + delta
+                output_ids = None
+                if request.return_token_ids:
+                    raw_output_ids = content.get("output_ids", [])
+                    prev_output_ids = output_id_buffers.get(index, [])
+                    if len(raw_output_ids) == completion_tokens.get(index, 0):
+                        output_ids = raw_output_ids[len(prev_output_ids) :]
+                        output_id_buffers[index] = raw_output_ids
+                    else:
+                        output_ids = raw_output_ids
+                        output_id_buffers[index] = prev_output_ids + raw_output_ids
 
                 # Handle reasoning content
                 if self.reasoning_parser and request.separate_reasoning:
@@ -744,6 +777,7 @@ class OpenAIServingChat(OpenAIServingBase):
                             index=index,
                             delta=DeltaMessage(reasoning_content=reasoning_text),
                             finish_reason=None,
+                            output_ids=output_ids,
                         )
                         chunk = ChatCompletionStreamResponse(
                             id=content["meta_info"]["id"],
@@ -792,12 +826,18 @@ class OpenAIServingChat(OpenAIServingBase):
                 else:
                     # Regular content
                     if delta:
+                        delta_message = (
+                            DeltaMessage(role="assistant", content=delta)
+                            if request.return_token_ids
+                            else DeltaMessage(content=delta)
+                        )
                         choice_data = ChatCompletionResponseStreamChoice(
                             index=index,
-                            delta=DeltaMessage(content=delta),
+                            delta=delta_message,
                             finish_reason=None,
                             matched_stop=None,
                             logprobs=choice_logprobs,
+                            output_ids=output_ids,
                         )
                         chunk = ChatCompletionStreamResponse(
                             id=content["meta_info"]["id"],
@@ -833,13 +873,18 @@ class OpenAIServingChat(OpenAIServingBase):
                     choices=[
                         ChatCompletionResponseStreamChoice(
                             index=idx,
-                            delta=DeltaMessage(),
+                            delta=(
+                                DeltaMessage(role="assistant", content="")
+                                if request.return_token_ids
+                                else DeltaMessage()
+                            ),
                             finish_reason=final_finish_reason,
                             matched_stop=(
                                 finish_reason_data["matched"]
                                 if "matched" in finish_reason_data
                                 else None
                             ),
+                            output_ids=[] if request.return_token_ids else None,
                         )
                     ],
                     model=request.model,
@@ -1022,6 +1067,9 @@ class OpenAIServingChat(OpenAIServingBase):
                     reasoning_content=reasoning_text if reasoning_text else None,
                 ),
                 logprobs=choice_logprobs,
+                output_ids=(
+                    ret_item.get("output_ids") if request.return_token_ids else None
+                ),
                 finish_reason=finish_reason["type"] if finish_reason else None,
                 matched_stop=(
                     finish_reason["matched"]
