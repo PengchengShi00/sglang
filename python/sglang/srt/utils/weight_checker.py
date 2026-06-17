@@ -19,39 +19,49 @@ class WeightChecker:
     def handle(self, action: str):
         logger.info(f"[WeightChecker] handle action={action}")
         if action == "snapshot":
-            self._snapshot()
+            self._snapshot(include_buffers=True)
         elif action == "reset_tensors":
-            self._reset_tensors()
+            self._reset_tensors(include_buffers=True)
         elif action == "compare":
-            self._compare()
+            self._compare(include_buffers=True)
+        elif action == "snapshot_parameters":
+            self._snapshot(include_buffers=False)
+        elif action == "reset_parameters":
+            self._reset_tensors(include_buffers=False)
+        elif action == "compare_parameters":
+            self._compare(include_buffers=False)
         else:
             raise Exception(f"Unsupported {action=}")
 
-    def _snapshot(self):
+    def _snapshot(self, include_buffers: bool):
         named_tensors = [
-            (name, param.data.detach().cpu()) for name, param in self._model_state()
+            (name, param.data.detach().cpu())
+            for name, param in self._model_state(include_buffers=include_buffers)
         ]
         self._snapshot_tensors = dict(named_tensors)
         assert len(self._snapshot_tensors) == len(
             named_tensors
         ), f"should not have duplicated tensor name"
 
-    def _reset_tensors(self):
-        for name, param in self._model_state():
+    def _reset_tensors(self, include_buffers: bool):
+        for name, param in self._model_state(include_buffers=include_buffers):
             param.copy_(_random_like(param))
 
-    def _compare(self):
+    def _compare(self, include_buffers: bool):
         assert self._snapshot_tensors is not None
 
         _check_tensors(
             expect_tensors=_postprocess_tensors(self._snapshot_tensors),
-            actual_tensors=_postprocess_tensors(dict(self._model_state())),
+            actual_tensors=_postprocess_tensors(
+                dict(self._model_state(include_buffers=include_buffers))
+            ),
         )
 
-    def _model_state(self):
+    def _model_state(self, include_buffers: bool):
         # TODO: support EAGLE etc (e.g. yield from both main model and draft model)
         yield from self._model_runner.model.named_parameters()
-        yield from self._model_runner.model.named_buffers()
+        if include_buffers:
+            yield from self._model_runner.model.named_buffers()
 
 
 def _check_tensors(
