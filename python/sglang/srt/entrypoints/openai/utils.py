@@ -14,6 +14,19 @@ from sglang.srt.entrypoints.openai.protocol import (
 logger = logging.getLogger(__name__)
 
 
+def to_output_token_logprob_pairs(
+    output_token_logprobs=None,
+) -> Optional[List[List[Union[float, int]]]]:
+    """Convert engine (logprob, token_id, text) triples to [[logprob, token_id], ...].
+
+    This preserves token ids that OpenAI-style ChoiceLogprobs drops when it only
+    keeps detokenized token strings.
+    """
+    if not output_token_logprobs:
+        return None
+    return [[logprob, token_id] for logprob, token_id, *_ in output_token_logprobs]
+
+
 def to_openai_style_logprobs(
     input_token_logprobs=None,
     output_token_logprobs=None,

@@ -25,12 +25,14 @@ class StreamDelta(msgspec.Struct, omit_defaults=True):
     content: Optional[str] = None
 
 
-class StreamChoice(msgspec.Struct):
+class StreamChoice(msgspec.Struct, omit_defaults=True):
     """A single choice in a streaming response."""
 
     index: int
     delta: StreamDelta
     logprobs: Optional[dict] = None
+    # SGLang extension: incremental [[logprob, token_id], ...]
+    output_token_logprobs: Optional[list] = None
     finish_reason: Optional[str] = None
     matched_stop: Union[None, int, str] = None
 
@@ -59,6 +61,7 @@ def build_sse_content(
     reasoning_content: Optional[str] = None,
     finish_reason: Optional[str] = None,
     logprobs: Optional[dict] = None,
+    output_token_logprobs: Optional[list] = None,
     matched_stop: Union[None, int, str] = None,
     usage: Optional[dict] = None,
 ) -> str:
@@ -74,6 +77,7 @@ def build_sse_content(
         reasoning_content: Reasoning/thinking content delta
         finish_reason: Finish reason if done
         logprobs: Log probabilities if requested
+        output_token_logprobs: Incremental [[logprob, token_id], ...] if requested
         matched_stop: Stop token/string that was matched
         usage: Token usage statistics
 
@@ -85,6 +89,7 @@ def build_sse_content(
         index=index,
         delta=delta,
         logprobs=logprobs,
+        output_token_logprobs=output_token_logprobs,
         finish_reason=finish_reason,
         matched_stop=matched_stop,
     )

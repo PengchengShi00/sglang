@@ -55,6 +55,7 @@ from sglang.srt.entrypoints.openai.utils import (
     process_routed_experts_from_ret,
     should_include_usage,
     to_openai_style_logprobs,
+    to_output_token_logprob_pairs,
 )
 from sglang.srt.environ import envs
 from sglang.srt.function_call.core_types import ToolCallItem
@@ -314,6 +315,7 @@ class OpenAIServingChat(OpenAIServingBase):
         parser_dict: Dict,
         has_tool_calls: Dict[int, bool],
         choice_logprobs: Optional[Dict],
+        output_token_logprobs: Optional[List[List[Union[float, int]]]],
         finish_reason_type: Optional[str],
         continuous_usage_stats: bool,
         prompt_tokens: Dict[int, int],
@@ -374,9 +376,22 @@ class OpenAIServingChat(OpenAIServingBase):
                 if remaining_chunk:
                     yield remaining_chunk
 
+            # Tool-call SSE chunks do not carry logprobs; emit them once per step
+            # so streaming clients can accumulate the same token logprobs as
+            # the non-streaming / regular-content path.
+            if choice_logprobs or output_token_logprobs:
+                yield build_sse_content(
+                    chunk_id=content["meta_info"]["id"],
+                    created=int(time.time()),
+                    model=request.model,
+                    index=index,
+                    logprobs=choice_logprobs,
+                    output_token_logprobs=output_token_logprobs,
+                )
+
         else:
             # Regular content
-            if delta:
+            if delta or choice_logprobs or output_token_logprobs:
                 usage = None
                 if continuous_usage_stats:
                     usage = UsageProcessor.calculate_token_usage(
@@ -390,8 +405,9 @@ class OpenAIServingChat(OpenAIServingBase):
                     created=int(time.time()),
                     model=request.model,
                     index=index,
-                    content=delta,
+                    content=delta if delta else None,
                     logprobs=choice_logprobs,
+                    output_token_logprobs=output_token_logprobs,
                     usage=usage,
                 )
 
@@ -1010,6 +1026,7 @@ class OpenAIServingChat(OpenAIServingBase):
 
                 # Handle logprobs
                 choice_logprobs = None
+                output_token_logprobs = None
                 if request.logprobs:
                     n_prev_token = n_prev_tokens.get(index, 0)
                     total_output_logprobs = content["meta_info"][
@@ -1019,6 +1036,11 @@ class OpenAIServingChat(OpenAIServingBase):
                         choice_logprobs = self._process_streaming_logprobs(
                             content, n_prev_token, total_output_logprobs
                         ).model_dump()
+                        output_token_logprobs = (
+                            self._process_streaming_output_token_logprobs(
+                                content, n_prev_token, total_output_logprobs
+                            )
+                        )
                     n_prev_tokens[index] = total_output_logprobs
 
                 finish_reason = content["meta_info"].get("finish_reason", None)
@@ -1068,6 +1090,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     parser_dict=parser_dict,
                     has_tool_calls=has_tool_calls,
                     choice_logprobs=choice_logprobs,
+                    output_token_logprobs=output_token_logprobs,
                     finish_reason_type=finish_reason_type,
                     continuous_usage_stats=continuous_usage_stats,
                     prompt_tokens=prompt_tokens,
@@ -1269,8 +1292,12 @@ class OpenAIServingChat(OpenAIServingBase):
         for idx, ret_item in enumerate(ret):
             # Process logprobs
             choice_logprobs = None
+            choice_output_token_logprobs = None
             if request.logprobs:
                 choice_logprobs = self._process_response_logprobs(ret_item)
+                choice_output_token_logprobs = to_output_token_logprob_pairs(
+                    ret_item["meta_info"].get("output_token_logprobs")
+                )
 
             # Handle hidden states
             hidden_states = process_hidden_states_from_ret(ret_item, request)
@@ -1344,6 +1371,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     reasoning_content=reasoning_text if reasoning_text else None,
                 ),
                 logprobs=choice_logprobs,
+                output_token_logprobs=choice_output_token_logprobs,
                 finish_reason=finish_reason["type"] if finish_reason else None,
                 matched_stop=(
                     finish_reason["matched"]
@@ -1554,6 +1582,20 @@ class OpenAIServingChat(OpenAIServingBase):
 
         token_logprobs = self._process_logprobs_tokens(logprobs, use_token_index=False)
         return ChoiceLogprobs(content=token_logprobs)
+
+    def _process_streaming_output_token_logprobs(
+        self,
+        content: Dict[str, Any],
+        n_prev_token: int,
+        total_output_logprobs: int,
+    ) -> Optional[List[List[Union[float, int]]]]:
+        """Extract incremental [[logprob, token_id], ...] for streaming."""
+        output_token_logprobs = content["meta_info"]["output_token_logprobs"]
+        if not self.tokenizer_manager.server_args.incremental_streaming_output:
+            output_token_logprobs = output_token_logprobs[
+                n_prev_token:total_output_logprobs
+            ]
+        return to_output_token_logprob_pairs(output_token_logprobs)
 
     def _process_reasoning_stream(
         self,

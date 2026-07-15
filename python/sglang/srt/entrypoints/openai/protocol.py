@@ -952,6 +952,9 @@ class ChatCompletionResponseChoice(BaseModel):
     index: int
     message: ChatMessage
     logprobs: Optional[Union[LogProbs, ChoiceLogprobs]] = None
+    # SGLang extension: [[logprob, token_id], ...] for generated tokens.
+    # Keeps token ids that OpenAI-style ChoiceLogprobs only expose as text.
+    output_token_logprobs: Optional[List[List[Union[float, int]]]] = None
     finish_reason: Optional[
         Literal[
             "stop", "length", "tool_calls", "content_filter", "function_call", "abort"
@@ -967,6 +970,8 @@ class ChatCompletionResponseChoice(BaseModel):
         data = handler(self)
         if self.hidden_states is None:
             data.pop("hidden_states", None)
+        if self.output_token_logprobs is None:
+            data.pop("output_token_logprobs", None)
         if self.prompt_token_ids is None:
             data.pop("prompt_token_ids", None)
         if self.meta_info is None:
@@ -1011,12 +1016,21 @@ class ChatCompletionResponseStreamChoice(BaseModel):
     index: int
     delta: DeltaMessage
     logprobs: Optional[Union[LogProbs, ChoiceLogprobs]] = None
+    # SGLang extension: incremental [[logprob, token_id], ...] for this chunk.
+    output_token_logprobs: Optional[List[List[Union[float, int]]]] = None
     finish_reason: Optional[
         Literal[
             "stop", "length", "tool_calls", "content_filter", "function_call", "abort"
         ]
     ] = None
     matched_stop: Union[None, int, str] = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if self.output_token_logprobs is None:
+            data.pop("output_token_logprobs", None)
+        return data
 
 
 class ChatCompletionStreamResponse(BaseModel):
